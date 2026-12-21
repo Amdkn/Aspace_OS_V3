@@ -1,5 +1,64 @@
 from abc import ABC, abstractmethod
+import re
 from typing import Any, Dict, List, Optional
+
+
+SECRET_PATTERNS = [
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "[REDACTED_JWT]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[REDACTED]"),
+]
+
+SENSITIVE_KEYS = {
+    "password",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "private_key",
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+}
+
+
+def redact_secrets(value: Any) -> Any:
+    """Recursively strips secret keys and secret-like strings from receipts and logs."""
+    if isinstance(value, str):
+        out = value
+        for rx, repl in SECRET_PATTERNS:
+            out = rx.sub(repl, out)
+        return out
+    if isinstance(value, list):
+        return [redact_secrets(v) for v in value]
+    if isinstance(value, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in value.items():
+            if str(k).lower() in SENSITIVE_KEYS:
+                cleaned[k] = "[REDACTED]"
+            else:
+                cleaned[k] = redact_secrets(v)
+        return cleaned
+    return value
+
+
+def contains_secret(value: Any) -> bool:
+    """Returns True if any secret-like pattern appears in value."""
+    if isinstance(value, str):
+        return any(rx.search(value) for rx, _ in SECRET_PATTERNS)
+    if isinstance(value, list):
+        return any(contains_secret(v) for v in value)
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if str(k).lower() in SENSITIVE_KEYS and v not in ("[REDACTED]", "", None):
+                return True
+            if contains_secret(v):
+                return True
+    return False
 
 
 class PluginError(Exception):
@@ -29,65 +88,49 @@ class MockPluginContext(PluginContext):
 class GatewayPlugin(ABC):
     """
     Base class for a Gateway Plugin.
-    Provides typed hooks for inspecting, preparing, executing, observing, reconciling, and cleaning up operations.
+    Provides typed hooks for discovering, inspecting, preparing, observing,
+    executing, reconciling, compensating, and cleaning up operations.
     """
 
     @abstractmethod
     def manifest(self) -> Dict[str, Any]:
-        """
-        Returns the capability manifest, including:
-        - capability_id (e.g., 'machine.plugin.demo')
-        - version (e.g., '0.1.0')
-        - permissions
-        """
+        """Returns the capability manifest."""
         pass
 
     @abstractmethod
     def health(self) -> Dict[str, Any]:
-        """
-        Returns the health contract of the plugin.
-        Expected keys: 'aggregate' (e.g., 'ONLINE', 'DEGRADED', 'UNKNOWN'), 'detail'.
-        """
+        """Returns the health contract of the plugin."""
         pass
 
+    def discovery(self) -> Dict[str, Any]:
+        """Returns dynamic capability metadata discovered at runtime."""
+        return {"manifest": self.manifest(), "health": self.health()}
+
     def inspect(self, payload: Dict[str, Any]) -> bool:
-        """
-        Inspects the payload to determine if it is valid for this plugin.
-        Returns True if valid, False otherwise.
-        """
+        """Inspects the payload to determine if it is valid for this plugin."""
         return True
 
     def prepare(self, context: PluginContext) -> None:
-        """
-        Prepares for execution (e.g., allocating resources, parsing payload).
-        Can raise PluginError.
-        """
+        """Prepares for execution (e.g., allocating resources, parsing payload)."""
         pass
 
     @abstractmethod
     def execute(self, context: PluginContext) -> Dict[str, Any]:
-        """
-        Executes the main operation.
-        Returns a partial receipt dictionary (e.g., {"state": "SUCCEEDED", "evidence": {...}}).
-        """
+        """Executes the main operation."""
         pass
 
     def observe(self, context: PluginContext, partial_receipt: Dict[str, Any]) -> None:
-        """
-        Observes the result of the execution.
-        Can mutate the receipt or record side effects.
-        """
+        """Observes the result of the execution."""
         pass
 
     def reconcile(self, context: PluginContext, receipt: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Reconciles the execution state. Ensure the returned receipt is complete.
-        """
+        """Reconciles the execution state and returns a complete receipt."""
         return receipt
 
+    def compensate(self, context: PluginContext, receipt: Dict[str, Any]) -> Dict[str, Any]:
+        """Optional compensation hook when a reversible effect must be rolled back."""
+        return {"compensated": False, "reason": "NOT_IMPLEMENTED", "operation_id": context.operation_id}
+
     def cleanup(self, context: PluginContext) -> None:
-        """
-        Cleans up resources after execution, observation, and reconciliation.
-        Executed even if an exception occurs in earlier steps.
-        """
+        """Cleans up resources after execution, observation, and reconciliation."""
         pass
