@@ -27,8 +27,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from fastmcp import FastMCP
-from plugin_sdk import PluginContext, PluginError
+from plugin_sdk import PluginContext, PluginError, redact_secrets
 from plugin_discovery import discover_plugins
+from capability_router import EffectIntent, PolymorphicCapabilityRouter, TransportAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +172,7 @@ def _normalize_process_capabilities(process_health):
 def _normalize_browser_capabilities(browser_health):
     health_map = browser_health.get("capabilities") or {}
     out = []
-    for cap_id in ("browser.tabs.read", "browser.dom.action", "browser.debugger.attach"):
+    for cap_id in ("browser.tabs.read", "browser.tabs.open", "browser.dom.observe", "browser.dom.action", "browser.debugger.attach"):
         availability = health_map.get(cap_id, "UNAVAILABLE")
         out.append(
             {
@@ -186,7 +187,7 @@ def _normalize_browser_capabilities(browser_health):
                 "backend": "browser",
                 "invocation": (
                     "P3_PRODUCTION_BRIDGE"
-                    if cap_id in {"browser.tabs.read", "browser.dom.action"}
+                    if cap_id in {"browser.tabs.read", "browser.tabs.open", "browser.dom.observe", "browser.dom.action"}
                     else "PRIVILEGED_SEPARATE_PATH"
                 ),
             }
@@ -212,7 +213,36 @@ def init_ledger(db_path: str):
                 receipt_ref TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS plugin_receipts (
+                operation_id TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                capability TEXT NOT NULL,
+                state TEXT NOT NULL,
+                receipt_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
         conn.commit()
+
+
+def _store_plugin_receipt(db_path: str, operation_id: str, fingerprint: str, capability: str, receipt: dict):
+    clean = redact_secrets(receipt)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO plugin_receipts(operation_id, fingerprint, capability, state, receipt_json, created_at) VALUES(?,?,?,?,?,?)",
+            (operation_id, fingerprint, capability, clean.get("state", "UNKNOWN"), _canonical_json(clean), datetime.datetime.now(datetime.timezone.utc).isoformat()),
+        )
+        conn.commit()
+
+
+def _get_plugin_receipt(db_path: str, operation_id: str):
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM plugin_receipts WHERE operation_id=?", (operation_id,)).fetchone()
+        if not row:
+            return None
+        return {"fingerprint": row["fingerprint"], "receipt": json.loads(row["receipt_json"])}
 
 
 def log_usage(
@@ -244,7 +274,7 @@ def log_usage(
                 1 if is_replay else 0,
                 state,
                 latency_ms,
-                error_detail,
+                redact_secrets(error_detail),
                 receipt_ref,
             ),
         )
@@ -410,6 +440,17 @@ def build_gateway(name, fs_url, process_url=None, browser_url=None, usage_db="ga
             op["fingerprint"] = _semantic_fingerprint(op)
             
             if plugin:
+                # Durable idempotent replay check for plugin operations
+                existing = _get_plugin_receipt(usage_db, operation_id)
+                if existing:
+                    if existing["fingerprint"] != op["fingerprint"]:
+                        resp = {"state": "CONFLICT", "error": "OPERATION_ID_FINGERPRINT_CONFLICT", "operation_id": operation_id}
+                        log_usage(usage_db, "amf_execute", "CONFLICT", int((time.monotonic() - start_time)*1000), operation_id, capability, action, False, "OPERATION_ID_FINGERPRINT_CONFLICT")
+                        return json.dumps(resp, indent=2)
+                    rep = dict(existing["receipt"])
+                    rep["replayed"] = True
+                    log_usage(usage_db, "amf_execute", rep.get("state", "UNKNOWN"), int((time.monotonic() - start_time)*1000), operation_id, capability, action, True, None, operation_id)
+                    return json.dumps(rep, indent=2)
                 # Route execution to Plugin SDK
                 ctx = PluginContext(operation_id, action, payload)
                 receipt = None
@@ -440,6 +481,8 @@ def build_gateway(name, fs_url, process_url=None, browser_url=None, usage_db="ga
                     if state in ("FAILED", "DENIED", "DLQ", "UNKNOWN"):
                         evidence = receipt.get("evidence")
                         error_detail = str(evidence) if evidence else None
+                    receipt = redact_secrets(receipt)
+                    _store_plugin_receipt(usage_db, operation_id, op["fingerprint"], capability, receipt)
                     log_usage(usage_db, "amf_execute", state, int((time.monotonic() - start_time)*1000), operation_id, capability, action, False, error_detail, receipt.get("operation_id"))
                     return json.dumps(receipt, indent=2)
                     
@@ -487,14 +530,19 @@ def build_gateway(name, fs_url, process_url=None, browser_url=None, usage_db="ga
 
     @mcp.tool()
     def amf_get_receipt(operation_id: str) -> str:
-        """Retrieves a durable filesystem receipt.
-
-        Process receipts are returned by process operations/replay; a process receipt
-        lookup endpoint is intentionally not fabricated here.
-        """
+        """Retrieves a durable receipt across filesystem, browser M1, and harness plugins."""
         start_time = time.monotonic()
         try:
             resp = fs.get_receipt(operation_id)
+            if isinstance(resp, dict) and resp.get("http_status") == 404:
+                plug = _get_plugin_receipt(usage_db, operation_id)
+                if plug:
+                    resp = plug["receipt"]
+                elif browser.configured:
+                    bresp = browser.get_receipt(operation_id)
+                    if isinstance(bresp, dict) and bresp.get("http_status") != 404:
+                        resp = bresp
+            resp = redact_secrets(resp)
             log_usage(usage_db, "amf_get_receipt", "SUCCEEDED", int((time.monotonic() - start_time)*1000), operation_id=operation_id)
             return json.dumps(resp, indent=2)
         except Exception as exc:
@@ -518,6 +566,54 @@ def build_gateway(name, fs_url, process_url=None, browser_url=None, usage_db="ga
         except Exception as exc:
             log_usage(usage_db, "amf_usage", "FAILED", int((time.monotonic() - start_time)*1000), error_detail=str(exc))
             raise
+
+    @mcp.tool()
+    def amf_route_effect(
+        effect_type: str,
+        operation_id: str,
+        mission_id: str,
+        target_identity: dict,
+        payload: dict,
+        session_mode: str = "elephant",
+        preferred_transport: str | None = None,
+    ) -> str:
+        """Routes a business EffectIntent across AMF transports using the Polymorphic Capability Router."""
+        router = PolymorphicCapabilityRouter()
+        def _mk_plugin_adapter(cap_id: str, supports_elephant: bool = True):
+            plug = loaded_plugins.get(cap_id)
+            if not plug:
+                return None
+            return TransportAdapter(
+                name=cap_id,
+                health_fn=plug.health,
+                execute_fn=lambda intent: json.loads(amf_execute(cap_id, intent.payload.get("action", "execute"), intent.operation_id, intent.payload)),
+                supports_elephant=supports_elephant,
+            )
+        for cap_id in ("harness.cli_anything", "harness.agent_desktop", "harness.api_anything"):
+            ad = _mk_plugin_adapter(cap_id, supports_elephant=True)
+            if ad:
+                router.register(ad)
+        ab = _mk_plugin_adapter("harness.agent_browser", supports_elephant=False)
+        if ab:
+            router.register(ab)
+        if browser.configured:
+            router.register(TransportAdapter(
+                name="amf.m1.chrome-native-messaging",
+                health_fn=lambda: _safe_health(browser, "browser"),
+                execute_fn=lambda intent: json.loads(amf_execute(intent.payload.get("capability", "browser.dom.action"), intent.payload.get("action", "browser.dom.action"), intent.operation_id, intent.payload)),
+                supports_elephant=True,
+            ))
+        intent = EffectIntent(
+            effect_type=effect_type,
+            operation_id=operation_id,
+            mission_id=mission_id,
+            target_identity=target_identity,
+            session_mode=session_mode,
+            payload=payload,
+            preferred_transport=preferred_transport,
+        )
+        res = redact_secrets(router.route_and_execute(intent))
+        return json.dumps(res, indent=2)
 
     return mcp
 
