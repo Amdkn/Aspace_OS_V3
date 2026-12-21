@@ -119,15 +119,39 @@ async function execDomObserve(tabId, payload) {
       let stopBtn = null;
       let sendBtn = null;
       let authHint = "unknown";
+      let sidebarLoading = false;
+      let primaryComposerPresent = false;
+      let resolvedComposerSelector = null;
 
       if (host === "chatgpt.com") {
-        userNodes = qAll('[data-message-author-role="user"]');
-        assistantNodes = qAll('[data-message-author-role="assistant"]');
-        composer = document.querySelector('#prompt-textarea, [contenteditable="true"][data-testid], textarea');
+        userNodes = qAll('[data-message-author-role="user"], [data-turn-key] [data-user-message-bubble]');
+        assistantNodes = qAll('[data-message-author-role="assistant"], [data-turn-key] [data-conversation-role="assistant"]');
+        const chatgptCandidates = [
+          'form [contenteditable="true"][role="textbox"]',
+          'div.ProseMirror[contenteditable="true"]',
+          '[contenteditable="true"][data-lexical-editor="true"]',
+          '#prompt-textarea',
+        ];
+        const primaryEl = qAll('#prompt-textarea').find(visible) || null;
+        primaryComposerPresent = Boolean(primaryEl);
+        for (const sel of chatgptCandidates) {
+          const el = qAll(sel).find(visible) || null;
+          if (el) {
+            composer = el;
+            resolvedComposerSelector = sel;
+            break;
+          }
+        }
         stopBtn = qAll('button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="Arrêter"]').find(visible) || null;
-        sendBtn = qAll('button[data-testid="send-button"], button[aria-label*="Send"], button[aria-label*="Envoyer"]').find(visible) || null;
+        sendBtn = qAll('button[data-testid="send-button"], form button[type="submit"], button[aria-label*="Send"], button[aria-label*="Envoyer"]').find(visible) || null;
+        sidebarLoading = Boolean(document.querySelector('nav [aria-busy="true"], nav [data-testid*="skeleton"], nav .animate-pulse'));
         const loginBtn = qAll('button, a').find((el) => /^(log in|sign up|se connecter)$/i.test((el.textContent || "").trim()) && visible(el));
-        authHint = loginBtn && !composer ? "login_required" : composer ? "authenticated_or_composer_ready" : "unknown";
+        const navAuth = Boolean(document.querySelector('a[href^="/c/"], button[data-testid*="profile"], [data-testid*="accounts-profile"]'));
+        authHint = loginBtn && !composer && !navAuth
+          ? "login_required"
+          : (composer || navAuth)
+            ? "authenticated_or_composer_ready"
+            : "unknown";
       } else if (host === "gemini.google.com") {
         userNodes = qAll('user-query, .user-query-container, [data-test-id="user-query"]');
         assistantNodes = qAll('model-response, .model-response-text, message-content');
@@ -165,6 +189,9 @@ async function execDomObserve(tabId, payload) {
         service: host,
         auth_indicator: authHint,
         composer_present: Boolean(composer && visible(composer)),
+        primary_composer_present: primaryComposerPresent || (host !== "chatgpt.com" && Boolean(composer && visible(composer))),
+        resolved_composer_selector: resolvedComposerSelector,
+        sidebar_loading: sidebarLoading,
         send_present: Boolean(sendBtn),
         send_enabled: Boolean(sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true"),
         stop_visible: Boolean(stopBtn),
@@ -175,6 +202,7 @@ async function execDomObserve(tabId, payload) {
         },
         last_user_text: lastUserText.slice(0, 4000),
         last_assistant_text: lastAssistantText.slice(0, 16000),
+        custom_present: Boolean(customEl && visible(customEl)),
         custom_text: customEl ? String(customEl.value ?? customEl.textContent ?? "") : null,
         captcha_detected: /verify you are human|just a moment|cf-turnstile|recaptcha/i.test(bodyText.slice(0, 2000)),
         dom_revision_material: `${location.href}|${userNodes.length}|${assistantNodes.length}|${streamingActive}|${lastAssistantText.length}`,
@@ -213,7 +241,14 @@ async function execDomAction(tabId, payload) {
           ? ['rich-textarea [contenteditable="true"]', '.ql-editor[contenteditable="true"]', 'textarea']
           : host === "claude.ai"
             ? ['div[contenteditable="true"].ProseMirror', '[data-testid="chat-input"]', '[contenteditable="true"]']
-            : ['#prompt-textarea', '[contenteditable="true"].ProseMirror', 'textarea'];
+            : [
+                'form [contenteditable="true"][role="textbox"]',
+                'div.ProseMirror[contenteditable="true"]',
+                '[contenteditable="true"][data-lexical-editor="true"]',
+                '#prompt-textarea',
+                '[contenteditable="true"].ProseMirror',
+                'textarea',
+              ];
         for (const c of candidates) {
           const el = document.querySelector(c);
           if (el && visible(el)) return el;
