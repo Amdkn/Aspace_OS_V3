@@ -110,9 +110,10 @@ def _fingerprint(intent: EffectIntent) -> str:
 class PolymorphicCapabilityRouter:
     """Selects and executes transports with strict refusal & EFFECT_UNKNOWN guards."""
 
-    def __init__(self, adapters: Dict[str, TransportAdapter] | None = None):
+    def __init__(self, adapters: Dict[str, TransportAdapter] | None = None, effect_ledger: Any = None):
         self.adapters: Dict[str, TransportAdapter] = dict(adapters or {})
         self.routing_history: List[Dict[str, Any]] = []
+        self.effect_ledger = effect_ledger
 
     def register(self, adapter: TransportAdapter) -> None:
         self.adapters[adapter.name] = adapter
@@ -204,6 +205,24 @@ class PolymorphicCapabilityRouter:
 
         in_flight_unknown = False
         reconciled_state: Optional[str] = None
+        # Persistent crash-safe check: if an earlier process recorded IN_FLIGHT or EFFECT_UNKNOWN,
+        # NO alternate transport may re-submit until observe() + reconcile() proves ABSENT_PROVEN!
+        if self.effect_ledger is not None:
+            prior = self.effect_ledger.get_effect_intent(intent.operation_id)
+            if prior and prior.get("effect_state") in {"IN_FLIGHT", "EFFECT_UNKNOWN", "PARTIAL"}:
+                in_flight_unknown = True
+            elif prior and prior.get("effect_state") == "CONFIRMED":
+                return {
+                    "schema": "aspace.routing.receipt.v1",
+                    "operation_id": intent.operation_id,
+                    "mission_id": intent.mission_id,
+                    "fingerprint": fp,
+                    "state": "SUCCEEDED",
+                    "replayed_from_ledger": True,
+                    "duplicate_submission_prevented": True,
+                    "attempts": attempts,
+                    "rejected": rejected,
+                }
 
         for cand in candidates:
             tname = cand["transport"]
@@ -265,12 +284,20 @@ class PolymorphicCapabilityRouter:
                     self.routing_history.append(result)
                     return result
 
+            if self.effect_ledger is not None and self.effect_ledger.get_effect_intent(intent.operation_id) is None:
+                self.effect_ledger.record_pre_effect_intent(
+                    intent.operation_id, intent.mission_id,
+                    str(intent.target_identity.get("conversation_id") or intent.target_identity.get("service") or intent.effect_type),
+                    fp, {"transport": tname, "precondition": intent.precondition},
+                )
             res = adapter.execute_fn(intent)
             state = str(res.get("state") or "FAILED").upper()
             err = str(res.get("error") or res.get("error_class") or "")
             attempts.append({"transport": tname, "phase": "execute", "state": state, "error": err or None, "score": cand["score"]})
 
             if state == "SUCCEEDED":
+                if self.effect_ledger is not None:
+                    self.effect_ledger.mark_effect_state(intent.operation_id, "CONFIRMED", {"transport": tname})
                 result = {
                     "schema": "aspace.routing.receipt.v1",
                     "operation_id": intent.operation_id,
@@ -308,6 +335,8 @@ class PolymorphicCapabilityRouter:
 
             # In-flight disconnect -> block naive retry!
             if state == "EFFECT_UNKNOWN" or res.get("in_flight") is True or err == "IN_FLIGHT_DISCONNECT":
+                if self.effect_ledger is not None:
+                    self.effect_ledger.mark_effect_state(intent.operation_id, "EFFECT_UNKNOWN", {"transport": tname, "error": err})
                 in_flight_unknown = True
                 continue
 

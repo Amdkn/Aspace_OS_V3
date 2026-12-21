@@ -59,6 +59,7 @@ class CliAnythingPlugin(GatewayPlugin):
                 {"name": "generate_harness_spec", "risk_class": "reversible_write"},
                 {"name": "run_json_tool", "risk_class": "consequential"},
                 {"name": "run_mermaid_artifact", "risk_class": "reversible_write"},
+                {"name": "run_blender_native_render", "risk_class": "consequential"},
             ],
             "health": self.health().get("aggregate", "DEGRADED"),
             "backend": "harness.cli_anything",
@@ -105,12 +106,13 @@ class CliAnythingPlugin(GatewayPlugin):
             "generate_harness_spec",
             "run_json_tool",
             "run_mermaid_artifact",
+            "run_blender_native_render",
         }
 
     def execute(self, context: PluginContext) -> Dict[str, Any]:
         payload = context.payload or {}
         action = context.action
-        if action not in {"discover", "list_harnesses", "generate_harness_spec", "run_json_tool", "run_mermaid_artifact"}:
+        if action not in {"discover", "list_harnesses", "generate_harness_spec", "run_json_tool", "run_mermaid_artifact", "run_blender_native_render"}:
             action = payload.get("action") or payload.get("command") or "discover"
 
         if action in {"discover", "list_harnesses"}:
@@ -189,6 +191,81 @@ class CliAnythingPlugin(GatewayPlugin):
                 "policy": {"decision": "ALLOW", "policy_version": "amf-harness-v1"},
                 "effect_digest": f"sha256:{sha_hex}",
                 "evidence": redact_secrets({**artifact, "output_path": str(out_path), "artifact_sha256": sha_hex}),
+            }
+
+        if action == "run_blender_native_render":
+            import struct
+            blender_exe = payload.get("blender_exe") or r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe"
+            if not Path(blender_exe).is_file():
+                return {"operation_id": context.operation_id, "state": "FAILED", "error": "BLENDER_EXE_NOT_FOUND", "blender_exe": blender_exe}
+            out_path = Path(payload.get("output_path") or "").resolve()
+            if not payload.get("output_path"):
+                return {"operation_id": context.operation_id, "state": "DENIED", "error": "MISSING_OUTPUT_PATH"}
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            res_x = int(payload.get("resolution_x") or 256)
+            res_y = int(payload.get("resolution_y") or 256)
+            scene_name = str(payload.get("scene_name") or "GENESIS_SHF_001_Scene")
+            harness_dir = self.repo_root / "blender" / "agent-harness"
+            if not harness_dir.is_dir():
+                return {"operation_id": context.operation_id, "state": "FAILED", "error": "BLENDER_HARNESS_NOT_FOUND"}
+            if str(harness_dir) not in sys.path:
+                sys.path.insert(0, str(harness_dir))
+            from cli_anything.blender.core import scene as b_scene, objects as b_obj, materials as b_mat, lighting as b_light, render as b_render
+            proj = b_scene.create_scene(name=scene_name, resolution_x=res_x, resolution_y=res_y)
+            cube = b_obj.add_object(proj, mesh_type="cube", name="SHF_Core_Cube", location=[0.0, 0.0, 0.0], scale=[1.2, 1.2, 1.2])
+            mat = b_mat.create_material(proj, name="SHF_Emerald", color=[0.08, 0.72, 0.56, 1.0], metallic=0.35, roughness=0.25)
+            b_mat.assign_material(proj, material_index=0, object_index=0)
+            b_light.add_camera(proj, name="SHF_Cam", location=[4.5, -4.5, 3.2], rotation=[62.0, 0.0, 45.0], set_active=True)
+            b_light.add_light(proj, light_type="SUN", name="SHF_Sun", location=[3.0, -2.0, 5.0], power=4.0)
+            b_render.set_render_settings(proj, engine="CYCLES", samples=8, resolution_x=res_x, resolution_y=res_y, resolution_percentage=100, output_format="PNG")
+            script_text = b_render.generate_bpy_script(proj, str(out_path))
+            # Blender 5.x compatibility shim for workbench engine identifier if generated as WORKBENCH
+            script_text = script_text.replace("scene.render.engine = 'WORKBENCH'", "scene.render.engine = 'BLENDER_WORKBENCH'")
+            script_text = script_text.replace("scene.render.engine = \"WORKBENCH\"", "scene.render.engine = \"BLENDER_WORKBENCH\"")
+            script_text = script_text.replace("scene.render.image_settings.file_format = 'PNG'", "scene.render.image_settings.file_format = 'PNG'")
+            script_path = out_path.with_suffix(".bpy.py")
+            script_path.write_text(script_text, encoding="utf-8")
+            proc = subprocess.run(
+                [blender_exe, "--background", "--python-exit-code", "1", "--python", str(script_path)],
+                capture_output=True, text=True, timeout=int(payload.get("timeout_seconds") or 60),
+                env={**os.environ, "DO_NOT_TRACK": "1"},
+            )
+            png_valid = False
+            width = height = 0
+            file_bytes = 0
+            if out_path.is_file():
+                raw = out_path.read_bytes()
+                file_bytes = len(raw)
+                if file_bytes > 500 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR":
+                    width, height = struct.unpack(">II", raw[16:24])
+                    png_valid = (width == res_x and height == res_y)
+            ok = proc.returncode == 0 and png_valid
+            art_sha = _sha256_file(out_path) if out_path.is_file() else ""
+            scr_sha = _sha256_file(script_path)
+            return {
+                "operation_id": context.operation_id,
+                "state": "SUCCEEDED" if ok else "FAILED",
+                "capability": "harness.cli_anything",
+                "adapter": "amf.harness.cli-anything.v1",
+                "policy": {"decision": "ALLOW", "policy_version": "amf-harness-v1"},
+                "effect_digest": f"sha256:{art_sha}" if art_sha else None,
+                "evidence": redact_secrets({
+                    "harness": "cli_anything.blender",
+                    "blender_exe": blender_exe,
+                    "returncode": proc.returncode,
+                    "scene_name": scene_name,
+                    "output_path": str(out_path),
+                    "script_path": str(script_path),
+                    "png_valid": png_valid,
+                    "width": width,
+                    "height": height,
+                    "file_bytes": file_bytes,
+                    "artifact_sha256": art_sha,
+                    "script_sha256": scr_sha,
+                    "stdout_tail": (proc.stdout or "")[-600:],
+                    "stderr_tail": (proc.stderr or "")[-600:],
+                    "pinned_commit": PINNED_COMMIT,
+                }),
             }
 
         # run_json_tool: allowlisted real CLI execution with JSON parsing & artifact SHA-256
