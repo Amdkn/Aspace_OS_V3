@@ -42,8 +42,9 @@ def run_test():
         test_file.write_text("hello world")
 
         # Test Stdio transport
+        usage_db_path = tdp / "gateway_usage.db"
         gateway_proc_stdio = subprocess.Popen(
-            [sys.executable, str(gateway), "--amf-url", amf_url],
+            [sys.executable, str(gateway), "--amf-url", amf_url, "--usage-db", str(usage_db_path)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -146,7 +147,7 @@ def run_test():
             gateway_proc_stdio.wait()
 
             gateway_proc_stdio = subprocess.Popen(
-                [sys.executable, str(gateway), "--amf-url", amf_url],
+                [sys.executable, str(gateway), "--amf-url", amf_url, "--usage-db", str(usage_db_path)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -169,7 +170,7 @@ def run_test():
 
         # Test real MCP Streamable HTTP transport with the FastMCP client.
         gateway_proc_http = subprocess.Popen(
-            [sys.executable, str(gateway), "--amf-url", amf_url, "--transport", "streamable-http", "--host", "127.0.0.1", "--port", "8055"],
+            [sys.executable, str(gateway), "--amf-url", amf_url, "--usage-db", str(usage_db_path), "--transport", "streamable-http", "--host", "127.0.0.1", "--port", "8055"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True

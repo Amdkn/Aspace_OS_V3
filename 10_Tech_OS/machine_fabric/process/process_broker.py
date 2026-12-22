@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -59,8 +60,12 @@ def pid_alive(pid:int)->bool:
         try:return psutil.pid_exists(pid) and psutil.Process(pid).is_running()
         except Exception:return False
     try:
-        os.kill(pid,0); return True
+        os.kill(pid,0)
     except Exception:return False
+    # A zombie (killed, not yet reaped) answers kill(0) but is not running.
+    try:
+        with open(f"/proc/{pid}/stat","r",encoding="utf-8") as f:return f.read().rsplit(")",1)[-1].split()[0]!="Z"
+    except Exception:return True
 
 def kill_tree(pid:int):
     if os.name=="nt":
@@ -179,7 +184,10 @@ class Engine:
         try:cwd.relative_to(self.allowed_root)
         except ValueError:raise Denied("cwd outside allowed root")
         if "shell" in p:raise Denied("shell field forbidden")
-        sid="proc-"+op["fingerprint"][:18]
+        # One session per operation: the semantic fingerprint ignores operation_id (so a replay of the
+        # same operation is recognised), hence an identical argv launched under a new operation_id must
+        # still get its own session instead of colliding on process_session.session_id.
+        sid="proc-"+hashlib.sha256((op["operation_id"]+"\n"+op["fingerprint"]).encode("utf-8")).hexdigest()[:18]
         outdir=self.allowed_root/".amf-process"/sid; outdir.mkdir(parents=True,exist_ok=True)
         stdout=outdir/"stdout.log"; stderr=outdir/"stderr.log"
         of=stdout.open("ab",buffering=0); ef=stderr.open("ab",buffering=0)
@@ -222,6 +230,11 @@ class Engine:
             try:proc.stdin.close()
             except Exception:pass
         if pid_alive(pid):kill_tree(pid)
+        if proc is not None:
+            # Reap our own child: on POSIX a killed but unreaped child stays a zombie that
+            # pid_alive() still reports as alive, which made stop() fail after a successful kill.
+            try:proc.wait(timeout=5)
+            except Exception:pass
         end=time.time()+5
         while pid_alive(pid) and time.time()<end:time.sleep(.1)
         if pid_alive(pid):
