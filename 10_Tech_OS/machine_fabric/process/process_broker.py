@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -179,7 +180,10 @@ class Engine:
         try:cwd.relative_to(self.allowed_root)
         except ValueError:raise Denied("cwd outside allowed root")
         if "shell" in p:raise Denied("shell field forbidden")
-        sid="proc-"+op["fingerprint"][:18]
+        # One session per operation: the semantic fingerprint ignores operation_id (so a replay of the
+        # same operation is recognised), hence an identical argv launched under a new operation_id must
+        # still get its own session instead of colliding on process_session.session_id.
+        sid="proc-"+hashlib.sha256((op["operation_id"]+"\n"+op["fingerprint"]).encode("utf-8")).hexdigest()[:18]
         outdir=self.allowed_root/".amf-process"/sid; outdir.mkdir(parents=True,exist_ok=True)
         stdout=outdir/"stdout.log"; stderr=outdir/"stderr.log"
         of=stdout.open("ab",buffering=0); ef=stderr.open("ab",buffering=0)

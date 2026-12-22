@@ -45,6 +45,14 @@ class T(unittest.TestCase):
         i2=self.e.execute(op(self.e,"interact-0001","machine.process.interact","write_stdin",{"session_id":sid,"text":"hello"}));self.assertTrue(i2["replayed"])
         r=wait_text(self.e,sid,"ECHO:hello");self.assertEqual(r["result"]["text"].count("ECHO:hello"),1)
         st=self.e.execute(op(self.e,"stop-0001","machine.process.stop","stop",{"session_id":sid}));self.assertEqual(st["state"],"SUCCEEDED");self.assertFalse(pb.pid_alive(pid))
+    def test_identical_argv_under_new_operation_gets_its_own_session(self):
+        # Regression found by GM-SHF-CAP-001 golden run: same argv, new operation_id -> UNIQUE constraint FAILED.
+        a=self.start("start-same-1");b=self.start("start-same-2")
+        self.assertNotEqual(a["result"]["session_id"],b["result"]["session_id"])
+        self.assertNotEqual(a["result"]["pid"],b["result"]["pid"])
+        replay=self.e.execute(op(self.e,"start-same-1","machine.process.start","start",{"argv":[sys.executable,str(FIX)],"cwd":str(self.root)}))
+        self.assertTrue(replay["replayed"]);self.assertEqual(replay["result"]["session_id"],a["result"]["session_id"])
+        wait_text(self.e,a["result"]["session_id"],"READY");wait_text(self.e,b["result"]["session_id"],"READY")
     def test_policy_denies_shell_and_nonallowlisted_executable(self):
         x=op(self.e,"deny-shell","machine.process.start","start",{"argv":[sys.executable,str(FIX)],"cwd":str(self.root),"shell":True})
         r=self.e.execute(x);self.assertEqual(r["state"],"DENIED")
